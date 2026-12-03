@@ -31,7 +31,12 @@ import re
 from typing import Optional
 
 import httpx
-from mcp.server.fastmcp import FastMCP
+try:
+    # mcp 2.x renamed FastMCP to MCPServer
+    from mcp.server.mcpserver import MCPServer as FastMCP
+except ImportError:
+    # mcp 1.x
+    from mcp.server.fastmcp import FastMCP
 
 # ── Configuration ──────────────────────────────────────────────────────────
 
