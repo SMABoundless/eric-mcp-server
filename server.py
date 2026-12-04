@@ -18,19 +18,25 @@ Usage — add to claude_desktop_config.json:
 {
     "mcpServers": {
         "eric": {
-            "command": "/Users/curious/eric-mcp-server/venv/bin/python3",
-            "args": ["/Users/curious/eric-mcp-server/server.py"]
+            "command": "/path/to/eric-mcp-server/venv/bin/python3",
+            "args": ["/path/to/eric-mcp-server/server.py"]
         }
     }
 }
 """
 
-import json
+import html
 import logging
+import re
 from typing import Optional
 
 import httpx
-from mcp.server.fastmcp import FastMCP
+try:
+    # mcp 2.x renamed FastMCP to MCPServer
+    from mcp.server.mcpserver import MCPServer as FastMCP
+except ImportError:
+    # mcp 1.x
+    from mcp.server.fastmcp import FastMCP
 
 # ── Configuration ──────────────────────────────────────────────────────────
 
@@ -52,8 +58,16 @@ DEFAULT_FIELDS = [
     "id", "title", "author", "source", "publicationdateyear", "description",
     "subject", "peerreviewed", "publicationtype", "educationlevel",
     "e_fulltextauth", "issn", "isbn", "url", "language", "institution",
-    "sponsor", "identifiersgeo",
+    "sponsor", "identifiersgeo", "sourceid",
 ]
+
+# The API returns at most this many records per request
+MAX_ROWS = 200
+
+# The first year ERIC covers
+FIRST_YEAR = 1966
+
+ERIC_ID_PATTERN = re.compile(r"^E[DJ]\d+$", re.IGNORECASE)
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("eric-mcp")
@@ -66,56 +80,212 @@ _last_results: list[dict] = []
 # ── Helpers ────────────────────────────────────────────────────────────────
 
 
+class EricAPIError(Exception):
+    """The ERIC API rejected a request."""
+
+
 async def _get(params: dict) -> dict:
-    """Make a request to the ERIC API."""
+    """Make a request to the ERIC API.
+
+    ERIC reports a rejected query (bad syntax, unknown field) in the body of
+    a reply whose HTTP status is 200, so the body is checked as well.
+    """
     params.setdefault("format", "json")
     async with httpx.AsyncClient(timeout=30) as client:
         resp = await client.get(API_BASE, params=params)
         resp.raise_for_status()
-        return resp.json()
+        data = resp.json()
+    error = data.get("error") if isinstance(data, dict) else None
+    if error:
+        message = error.get("msg") if isinstance(error, dict) else str(error)
+        raise EricAPIError(message or "ERIC rejected the request")
+    return data
+
+
+def _failure(e: Exception) -> str:
+    """What to tell the user when a request failed."""
+    if isinstance(e, EricAPIError):
+        return f"ERIC rejected the query: {e}"
+    if isinstance(e, httpx.HTTPStatusError):
+        return f"ERIC API error: {e.response.status_code} — {e.response.text[:300]}"
+    if isinstance(e, httpx.TimeoutException):
+        return "ERIC did not answer within 30 seconds. Try again shortly."
+    return f"Request failed: {e}"
+
+
+def _items(value) -> list[str]:
+    """A field as a list of clean strings.
+
+    ERIC gives some fields as a list and some as a single value, and text
+    carries HTML entities such as &apos;.
+    """
+    if value is None:
+        return []
+    values = value if isinstance(value, list) else [value]
+    cleaned = []
+    for v in values:
+        text = html.unescape(str(v)).strip() if v is not None else ""
+        if text:
+            cleaned.append(text)
+    return cleaned
+
+
+def _text(value, sep: str = "; ") -> str:
+    """A field as one string, "" when it is empty."""
+    return sep.join(_items(value))
 
 
 def _clean(value):
-    """Clean list or empty values from ERIC API responses."""
-    if isinstance(value, list):
-        filtered = [v for v in value if v and v != ""]
-        if not filtered:
-            return None
-        return "; ".join(str(v) for v in filtered)
-    if value == "" or value == []:
+    """A field as one string, or None when it is empty."""
+    return _text(value) or None
+
+
+def _has_full_text(doc: dict) -> bool:
+    """Whether ERIC holds the full text. The API gives 1 or 0."""
+    return str(doc.get("e_fulltextauth", "")).strip() in ("1", "T")
+
+
+def _pdf_url(doc: dict) -> Optional[str]:
+    eric_id = _text(doc.get("id"))
+    if _has_full_text(doc) and eric_id:
+        return f"https://files.eric.ed.gov/fulltext/{eric_id}.pdf"
+    return None
+
+
+def _serial_numbers(value) -> list[str]:
+    """ISSNs or ISBNs without the "ISSN-" or "ISBN-" label ERIC puts in front."""
+    return [re.sub(r"^E?IS[SB]N[-: ]*", "", v, flags=re.IGNORECASE) for v in _items(value)]
+
+
+def _doi(doc: dict) -> Optional[str]:
+    """The DOI, when the record's URL is a doi.org link."""
+    match = re.match(r"^https?://(?:dx\.)?doi\.org/(10\.\S+)$", _text(doc.get("url")), re.IGNORECASE)
+    return match.group(1) if match else None
+
+
+def _parse_sourceid(sourceid: str) -> dict:
+    """Volume, issue and pages from a citation such as "v51 n4 p420-443 Dec 2019"."""
+    parts: dict = {}
+    if not sourceid or not re.match(r"^v\S+", sourceid):
+        return parts
+    volume = re.match(r"^v(\S+)", sourceid)
+    issue = re.search(r"\sn(\S+)", sourceid)
+    pages = re.search(r"\sp(\d\S*)", sourceid)
+    article = re.search(r"\s(?:Article\s+(\S+)|(e\d+))(?=\s|$)", sourceid)
+    if volume:
+        parts["volume"] = volume.group(1)
+    if issue:
+        parts["issue"] = issue.group(1)
+    if pages:
+        start, _, end = pages.group(1).partition("-")
+        parts["start_page"] = start
+        if end:
+            parts["end_page"] = end
+    elif article:
+        parts["start_page"] = article.group(1) or article.group(2)
+    return parts
+
+
+def _quote(text: str) -> str:
+    """Text as a quoted phrase for an ERIC query."""
+    escaped = text.replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{escaped}"'
+
+
+def _year(value, name: str) -> Optional[int]:
+    """A year argument as a number; None when it was not given."""
+    if value is None or str(value).strip() == "":
         return None
-    return value
+    text = str(value).strip()
+    if not re.match(r"^\d{4}$", text):
+        raise ValueError(f"{name} must be a four-digit year, e.g. 2020 (got {value!r})")
+    return int(text)
+
+
+def _year_filter(year_from, year_to) -> Optional[str]:
+    """A publication-year range for an ERIC query, or None when no year was given."""
+    first = _year(year_from, "year_from")
+    last = _year(year_to, "year_to")
+    if first is None and last is None:
+        return None
+    if first is not None and last is not None and first > last:
+        raise ValueError(f"year_from ({first}) is later than year_to ({last})")
+    if first is not None and first == last:
+        return f"publicationdateyear:{first}"
+    return f"publicationdateyear:[{first if first is not None else FIRST_YEAR} TO {last if last is not None else '*'}]"
+
+
+def _build_search(
+    query: str,
+    search_type: str = "keyword",
+    peer_reviewed: bool = False,
+    full_text_only: bool = False,
+    year_from=None,
+    year_to=None,
+    education_level: Optional[str] = None,
+) -> str:
+    """The ERIC query for a search and its filters."""
+    query = query.strip()
+    if not query:
+        raise ValueError("query is empty")
+    if search_type in ("title", "author", "subject", "source"):
+        search = f"{search_type}:{_quote(query)}"
+    else:
+        search = query
+
+    filters = []
+    if peer_reviewed:
+        filters.append("peerreviewed:T")
+    if full_text_only:
+        filters.append("e_fulltextauth:1")
+    years = _year_filter(year_from, year_to)
+    if years:
+        filters.append(years)
+    if education_level and education_level.strip():
+        filters.append(f"educationlevel:{_quote(education_level.strip())}")
+
+    if not filters:
+        return search
+    # Brackets keep an OR inside the query from swallowing the filters
+    if search_type not in ("title", "author", "subject", "source"):
+        search = f"({search})"
+    return " AND ".join([search] + filters)
 
 
 def _format_record(doc: dict, verbose: bool = False) -> str:
     """Format a single ERIC record for display."""
     lines = []
-    eric_id = doc.get("id", "Unknown")
-    title = doc.get("title", "No title")
+    eric_id = _text(doc.get("id")) or "Unknown"
+    title = _text(doc.get("title")) or "No title"
     authors = _clean(doc.get("author"))
-    source = doc.get("source", "")
-    year = doc.get("publicationdateyear", "")
-    peer = doc.get("peerreviewed", "")
+    source = _text(doc.get("source"))
+    sourceid = _text(doc.get("sourceid"))
+    year = _text(doc.get("publicationdateyear"))
+    peer = _text(doc.get("peerreviewed"))
     pub_type = _clean(doc.get("publicationtype"))
     edu_level = _clean(doc.get("educationlevel"))
     descriptors = _clean(doc.get("subject"))
-    abstract = doc.get("description", "")
-    fulltext = doc.get("e_fulltextauth", "")
-    url = doc.get("url", "")
-    issn = doc.get("issn", "")
-    isbn = doc.get("isbn", "")
-    institution = doc.get("institution", "")
+    abstract = _text(doc.get("description"))
+    url = _text(doc.get("url"))
+    issn = _text(_serial_numbers(doc.get("issn")), ", ")
+    isbn = _text(_serial_numbers(doc.get("isbn")), ", ")
+    institution = _clean(doc.get("institution"))
     sponsor = _clean(doc.get("sponsor"))
-    language = doc.get("language", "")
+    languages = [l for l in _items(doc.get("language")) if l.lower() != "english"]
     geo = _clean(doc.get("identifiersgeo"))
+    pdf = _pdf_url(doc)
 
     lines.append(f"**{title}**")
     if authors:
         lines.append(f"Authors: {authors}")
-    if source and year:
-        lines.append(f"Source: {source}, {year}")
-    elif source:
-        lines.append(f"Source: {source}")
+    if source:
+        # sourceid already ends with the date ("v51 n4 p420-443 Dec 2019")
+        if sourceid and sourceid.startswith("v"):
+            lines.append(f"Source: {source}, {sourceid}")
+        elif year:
+            lines.append(f"Source: {source}, {year}")
+        else:
+            lines.append(f"Source: {source}")
     elif year:
         lines.append(f"Year: {year}")
 
@@ -124,7 +294,7 @@ def _format_record(doc: dict, verbose: bool = False) -> str:
     tags = []
     if peer == "T":
         tags.append("Peer-Reviewed")
-    if fulltext == "T":
+    if pdf:
         tags.append("Full Text on ERIC")
     if pub_type:
         tags.append(pub_type)
@@ -133,8 +303,8 @@ def _format_record(doc: dict, verbose: bool = False) -> str:
 
     if edu_level:
         lines.append(f"Education Level: {edu_level}")
-    if language and language != "English":
-        lines.append(f"Language: {language}")
+    if languages:
+        lines.append(f"Language: {', '.join(languages)}")
     if institution:
         lines.append(f"Institution: {institution}")
     if sponsor:
@@ -149,8 +319,8 @@ def _format_record(doc: dict, verbose: bool = False) -> str:
     if url:
         lines.append(f"URL: {url}")
     lines.append(f"ERIC Link: https://eric.ed.gov/?id={eric_id}")
-    if fulltext == "T" and eric_id.startswith("ED"):
-        lines.append(f"Full Text: https://files.eric.ed.gov/fulltext/{eric_id}.pdf")
+    if pdf:
+        lines.append(f"Full Text: {pdf}")
 
     if verbose and abstract:
         lines.append(f"\nAbstract: {abstract}")
@@ -160,49 +330,40 @@ def _format_record(doc: dict, verbose: bool = False) -> str:
     return "\n".join(lines)
 
 
+def _doc_type(doc: dict) -> tuple[str, str]:
+    """The RIS type and BibTeX entry type for a record."""
+    pub_type = _text(doc.get("publicationtype"))
+    if "Journal Articles" in pub_type:
+        return "JOUR", "article"
+    if "Dissertations" in pub_type or "Theses" in pub_type:
+        return "THES", "mastersthesis" if "Masters" in pub_type else "phdthesis"
+    if "Books" in pub_type:
+        return "BOOK", "book"
+    if "Speeches" in pub_type or "Proceedings" in pub_type:
+        return "CONF", "inproceedings"
+    if "Reports" in pub_type:
+        return "RPRT", "techreport"
+    return "GEN", "misc"
+
+
 def _to_ris(doc: dict) -> str:
     """Convert an ERIC record to RIS format."""
-    eric_id = doc.get("id", "")
-    pub_type = _clean(doc.get("publicationtype")) or ""
-
-    # Map ERIC publication types to RIS types
-    if "Journal Articles" in pub_type:
-        ris_type = "JOUR"
-    elif "Books" in pub_type:
-        ris_type = "BOOK"
-    elif "Dissertations" in pub_type or "Theses" in pub_type:
-        ris_type = "THES"
-    elif "Reports" in pub_type:
-        ris_type = "RPRT"
-    elif "Speeches" in pub_type or "Conference" in pub_type:
-        ris_type = "CONF"
-    else:
-        ris_type = "GEN"
-
+    eric_id = _text(doc.get("id"))
+    ris_type, _ = _doc_type(doc)
     lines = [f"TY  - {ris_type}"]
 
-    # Title
-    title = doc.get("title", "")
+    title = _text(doc.get("title"))
     if title:
         lines.append(f"TI  - {title}")
+    for author in _items(doc.get("author")):
+        lines.append(f"AU  - {author}")
 
-    # Authors
-    authors = doc.get("author")
-    if authors and isinstance(authors, list):
-        for a in authors:
-            if a:
-                lines.append(f"AU  - {a}")
-    elif authors:
-        lines.append(f"AU  - {authors}")
-
-    # Year
-    year = doc.get("publicationdateyear", "")
+    year = _text(doc.get("publicationdateyear"))
     if year:
         lines.append(f"PY  - {year}")
         lines.append(f"DA  - {year}///")
 
-    # Source / journal
-    source = doc.get("source", "")
+    source = _text(doc.get("source"))
     if source:
         if ris_type == "JOUR":
             lines.append(f"JO  - {source}")
@@ -210,123 +371,150 @@ def _to_ris(doc: dict) -> str:
         else:
             lines.append(f"PB  - {source}")
 
-    # Abstract
-    abstract = doc.get("description", "")
+    if ris_type == "JOUR":
+        citation = _parse_sourceid(_text(doc.get("sourceid")))
+        if citation.get("volume"):
+            lines.append(f"VL  - {citation['volume']}")
+        if citation.get("issue"):
+            lines.append(f"IS  - {citation['issue']}")
+        if citation.get("start_page"):
+            lines.append(f"SP  - {citation['start_page']}")
+        if citation.get("end_page"):
+            lines.append(f"EP  - {citation['end_page']}")
+
+    abstract = _text(doc.get("description"))
     if abstract:
         lines.append(f"AB  - {abstract}")
+    for subject in _items(doc.get("subject")):
+        lines.append(f"KW  - {subject}")
+    for number in _serial_numbers(doc.get("issn")) + _serial_numbers(doc.get("isbn")):
+        lines.append(f"SN  - {number}")
+    for language in _items(doc.get("language")):
+        lines.append(f"LA  - {language}")
 
-    # Keywords / ERIC descriptors
-    subjects = doc.get("subject")
-    if subjects and isinstance(subjects, list):
-        for s in subjects:
-            if s:
-                lines.append(f"KW  - {s}")
-    elif subjects:
-        lines.append(f"KW  - {subjects}")
-
-    # ISSN
-    issn = doc.get("issn", "")
-    if issn:
-        lines.append(f"SN  - {issn}")
-
-    # ISBN
-    isbn = doc.get("isbn", "")
-    if isbn:
-        lines.append(f"SN  - {isbn}")
-
-    # Language
-    lang = doc.get("language", "")
-    if lang:
-        lines.append(f"LA  - {lang}")
-
-    # URL
-    url = doc.get("url", "")
+    doi = _doi(doc)
+    if doi:
+        lines.append(f"DO  - {doi}")
+    url = _text(doc.get("url"))
     if url:
         lines.append(f"UR  - {url}")
-
-    # ERIC link
     lines.append(f"UR  - https://eric.ed.gov/?id={eric_id}")
-
-    # Full text PDF link
-    fulltext = doc.get("e_fulltextauth", "")
-    if fulltext == "T" and eric_id.startswith("ED"):
-        lines.append(f"L1  - https://files.eric.ed.gov/fulltext/{eric_id}.pdf")
+    pdf = _pdf_url(doc)
+    if pdf:
+        lines.append(f"L1  - {pdf}")
 
     # ERIC number as accession number
     lines.append(f"AN  - {eric_id}")
-
-    # Database
     lines.append("DB  - ERIC")
-
-    lines.append("ER  -")
+    lines.append("ER  - ")
     return "\n".join(lines)
+
+
+_BIBTEX_ESCAPES = {
+    "\\": "\\textbackslash{}",
+    "{": "\\{",
+    "}": "\\}",
+    "&": "\\&",
+    "%": "\\%",
+    "$": "\\$",
+    "#": "\\#",
+    "_": "\\_",
+    "~": "\\textasciitilde{}",
+    "^": "\\textasciicircum{}",
+}
+
+
+def _bibtex_escape(text: str) -> str:
+    return "".join(_BIBTEX_ESCAPES.get(c, c) for c in text)
 
 
 def _to_bibtex(doc: dict) -> str:
     """Convert an ERIC record to BibTeX format."""
-    eric_id = doc.get("id", "").replace(" ", "")
-    pub_type = _clean(doc.get("publicationtype")) or ""
-    year = doc.get("publicationdateyear", "")
-    title = doc.get("title", "")
-    source = doc.get("source", "")
-    abstract = doc.get("description", "")
-    url = doc.get("url", "")
-    issn = doc.get("issn", "")
-    isbn = doc.get("isbn", "")
+    eric_id = _text(doc.get("id")).replace(" ", "")
+    _, entry_type = _doc_type(doc)
+    source = _text(doc.get("source"))
 
-    # Entry type
-    if "Journal Articles" in pub_type:
-        entry_type = "article"
-    elif "Books" in pub_type:
-        entry_type = "book"
-    elif "Dissertations" in pub_type or "Theses" in pub_type:
-        entry_type = "phdthesis"
-    elif "Speeches" in pub_type or "Conference" in pub_type:
-        entry_type = "inproceedings"
-    else:
-        entry_type = "techreport"
-
-    # Authors
-    authors = doc.get("author")
-    if isinstance(authors, list):
-        author_str = " and ".join(a for a in authors if a)
-    elif authors:
-        author_str = str(authors)
-    else:
-        author_str = ""
-
-    # Descriptors as keywords
-    subjects = doc.get("subject")
-    if isinstance(subjects, list):
-        kw_str = ", ".join(s for s in subjects if s)
-    elif subjects:
-        kw_str = str(subjects)
-    else:
-        kw_str = ""
+    fields: list[tuple[str, str]] = []
+    authors = " and ".join(_items(doc.get("author")))
+    if authors:
+        fields.append(("author", authors))
+    fields.append(("title", _text(doc.get("title"))))
+    year = _text(doc.get("publicationdateyear"))
+    if year:
+        fields.append(("year", year))
+    if source:
+        venue = {
+            "article": "journal",
+            "inproceedings": "booktitle",
+            "book": "publisher",
+            "phdthesis": "school",
+            "mastersthesis": "school",
+            "misc": "howpublished",
+        }.get(entry_type, "institution")
+        fields.append((venue, source))
+    if entry_type == "article":
+        citation = _parse_sourceid(_text(doc.get("sourceid")))
+        if citation.get("volume"):
+            fields.append(("volume", citation["volume"]))
+        if citation.get("issue"):
+            fields.append(("number", citation["issue"]))
+        if citation.get("start_page"):
+            pages = citation["start_page"]
+            if citation.get("end_page"):
+                pages += f"--{citation['end_page']}"
+            fields.append(("pages", pages))
+    abstract = _text(doc.get("description"))
+    if abstract:
+        fields.append(("abstract", abstract))
+    keywords = _text(doc.get("subject"), ", ")
+    if keywords:
+        fields.append(("keywords", keywords))
+    issn = _text(_serial_numbers(doc.get("issn")), ", ")
+    if issn:
+        fields.append(("issn", issn))
+    isbn = _text(_serial_numbers(doc.get("isbn")), ", ")
+    if isbn:
+        fields.append(("isbn", isbn))
+    doi = _doi(doc)
+    if doi:
+        fields.append(("doi", doi))
+    url = _text(doc.get("url")) or f"https://eric.ed.gov/?id={eric_id}"
+    fields.append(("url", url))
+    fields.append(("note", f"ERIC Number: {eric_id}"))
 
     lines = [f"@{entry_type}{{{eric_id},"]
-    if author_str:
-        lines.append(f"  author = {{{author_str}}},")
-    lines.append(f"  title = {{{title}}},")
-    if year:
-        lines.append(f"  year = {{{year}}},")
-    if entry_type == "article" and source:
-        lines.append(f"  journal = {{{source}}},")
-    elif source:
-        lines.append(f"  institution = {{{source}}},")
-    if abstract:
-        lines.append(f"  abstract = {{{abstract}}},")
-    if kw_str:
-        lines.append(f"  keywords = {{{kw_str}}},")
-    if issn:
-        lines.append(f"  issn = {{{issn}}},")
-    if isbn:
-        lines.append(f"  isbn = {{{isbn}}},")
-    if url:
-        lines.append(f"  url = {{{url}}},")
-    lines.append(f"  note = {{ERIC Number: {eric_id}}},")
+    for name, value in fields:
+        # DOIs and URLs are left as they are; LaTeX packages read them verbatim
+        text = value if name in ("doi", "url") else _bibtex_escape(value)
+        lines.append(f"  {name} = {{{text}}},")
     lines.append("}")
     return "\n".join(lines)
+
+
+async def _records_for_export(eric_ids: Optional[list[str]]) -> tuple[list[dict], list[str]]:
+    """The records to export: the ones named, or the most recent results.
+
+    Returns the records and the IDs that ERIC did not return.
+    """
+    if not eric_ids:
+        return _last_results, []
+    wanted = list(dict.fromkeys(i.strip().upper() for i in eric_ids if i and i.strip()))
+    invalid = [i for i in wanted if not ERIC_ID_PATTERN.match(i)]
+    if invalid:
+        raise ValueError(f"Not ERIC IDs (expected e.g. EJ1234567 or ED654321): {', '.join(invalid)}")
+    held = {_text(d.get("id")): d for d in _last_results}
+    found = {i: held[i] for i in wanted if i in held}
+    missing = [i for i in wanted if i not in found]
+    for offset in range(0, len(missing), 50):
+        batch = missing[offset:offset + 50]
+        data = await _get({
+            "search": f"id:({' OR '.join(batch)})",
+            "rows": len(batch),
+            "fields": ",".join(DEFAULT_FIELDS),
+        })
+        for doc in data.get("response", {}).get("docs", []):
+            found[_text(doc.get("id"))] = doc
+    return [found[i] for i in wanted if i in found], [i for i in wanted if i not in found]
 
 
 # ── Tools ──────────────────────────────────────────────────────────────────
@@ -348,10 +536,14 @@ async def eric_search(
     Search the ERIC education research database.
 
     Args:
-        query: Search terms or ERIC advanced query.
+        query: Search terms or ERIC advanced query. In a keyword search ERIC
+               matches records containing ANY of the words and ranks those
+               with more of them first; put a phrase in quotes or join words
+               with AND to require all of them
+               (e.g. '"flipped classroom" AND engagement').
         search_type: One of: keyword, title, author, subject, source, advanced.
                      - keyword: searches all fields (default)
-                     - title: searches the title field
+                     - title: searches the title field for the phrase
                      - author: searches the author field
                      - subject: searches ERIC descriptors (controlled vocabulary)
                      - source: searches by journal or publisher name
@@ -367,48 +559,16 @@ async def eric_search(
     """
     global _last_results
 
-    # Build search string
-    if search_type == "title":
-        search = f'title:"{query}"'
-    elif search_type == "author":
-        search = f'author:"{query}"'
-    elif search_type == "subject":
-        search = f'subject:"{query}"'
-    elif search_type == "source":
-        search = f'source:"{query}"'
-    elif search_type == "advanced":
-        search = query
-    else:
-        search = query
-
-    # Add filters
-    if peer_reviewed:
-        search += " AND peerreviewed:T"
-    if full_text_only:
-        search += " AND e_fulltextauth:T"
-    if year_from and year_to:
-        if year_from == year_to:
-            search += f" AND publicationdateyear:{year_from}"
-        else:
-            years = " OR ".join(
-                f"publicationdateyear:{y}" for y in range(int(year_from), int(year_to) + 1)
-            )
-            search += f" AND ({years})"
-    elif year_from:
-        # ERIC doesn't support range queries, so we go up to current year
-        years = " OR ".join(
-            f"publicationdateyear:{y}" for y in range(int(year_from), 2027)
+    try:
+        search = _build_search(
+            query, search_type, peer_reviewed, full_text_only,
+            year_from, year_to, education_level,
         )
-        search += f" AND ({years})"
-    elif year_to:
-        years = " OR ".join(
-            f"publicationdateyear:{y}" for y in range(1966, int(year_to) + 1)
-        )
-        search += f" AND ({years})"
-    if education_level:
-        search += f' AND educationlevel:"{education_level}"'
+    except ValueError as e:
+        return f"Invalid search: {e}"
 
-    rows = min(count, 200)
+    rows = max(1, min(count, MAX_ROWS))
+    start = max(0, start)
 
     params = {
         "search": search,
@@ -419,28 +579,28 @@ async def eric_search(
 
     try:
         data = await _get(params)
-    except httpx.HTTPStatusError as e:
-        return f"ERIC API error: {e.response.status_code} — {e.response.text[:300]}"
     except Exception as e:
-        return f"Request failed: {e}"
+        return _failure(e)
 
     response = data.get("response", {})
     total = response.get("numFound", 0)
     docs = response.get("docs", [])
 
-    _last_results = docs
-
     if not docs:
+        if total:
+            return f"No results on this page: {total:,} records match, and start={start} is past the last one."
         return f"No results found for: {search}"
 
-    lines = [f"**ERIC Search Results** — {total:,} total (showing {len(docs)})\n"]
+    _last_results = docs
+
+    lines = [f"**ERIC Search Results** — {total:,} total (showing {start + 1}–{start + len(docs)})\n"]
     lines.append(f"Query: `{search}`\n")
 
     for i, doc in enumerate(docs, start + 1):
         lines.append(f"---\n### {i}. {_format_record(doc)}\n")
 
     if total > start + len(docs):
-        lines.append(f"\n*Use start={start + rows} to see the next page of results.*")
+        lines.append(f"\n*Use start={start + len(docs)} to see the next page of results.*")
 
     return "\n".join(lines)
 
@@ -455,6 +615,10 @@ async def eric_get_record(eric_id: str) -> str:
     """
     global _last_results
 
+    eric_id = eric_id.strip().upper()
+    if not ERIC_ID_PATTERN.match(eric_id):
+        return f"Not an ERIC ID: {eric_id!r}. ERIC IDs look like EJ1234567 or ED654321."
+
     params = {
         "search": f"id:{eric_id}",
         "rows": 1,
@@ -464,7 +628,7 @@ async def eric_get_record(eric_id: str) -> str:
     try:
         data = await _get(params)
     except Exception as e:
-        return f"Request failed: {e}"
+        return _failure(e)
 
     docs = data.get("response", {}).get("docs", [])
     if not docs:
@@ -491,7 +655,9 @@ async def eric_thesaurus_search(term: str, count: int = 25) -> str:
         term: A topic or keyword to explore (e.g. "curiosity", "flipped classroom").
         count: Number of records to sample descriptors from (max 200).
     """
-    rows = min(count, 200)
+    if not term.strip():
+        return "Invalid search: term is empty"
+    rows = max(1, min(count, MAX_ROWS))
     params = {
         "search": term,
         "rows": rows,
@@ -501,7 +667,7 @@ async def eric_thesaurus_search(term: str, count: int = 25) -> str:
     try:
         data = await _get(params)
     except Exception as e:
-        return f"Request failed: {e}"
+        return _failure(e)
 
     response = data.get("response", {})
     total = response.get("numFound", 0)
@@ -513,16 +679,11 @@ async def eric_thesaurus_search(term: str, count: int = 25) -> str:
     # Count descriptor frequency
     freq: dict[str, int] = {}
     for doc in docs:
-        subjects = doc.get("subject", [])
-        if isinstance(subjects, list):
-            for s in subjects:
-                if s:
-                    freq[s] = freq.get(s, 0) + 1
-        elif subjects:
-            freq[str(subjects)] = freq.get(str(subjects), 0) + 1
+        for s in _items(doc.get("subject")):
+            freq[s] = freq.get(s, 0) + 1
 
     # Sort by frequency
-    sorted_descriptors = sorted(freq.items(), key=lambda x: -x[1])
+    sorted_descriptors = sorted(freq.items(), key=lambda x: (-x[1], x[0]))
 
     lines = [
         f"**ERIC Descriptors for \"{term}\"**",
@@ -547,6 +708,7 @@ async def eric_author_search(
     peer_reviewed: bool = False,
     year_from: Optional[str] = None,
     count: int = 25,
+    start: int = 0,
 ) -> str:
     """
     Search ERIC for works by a specific author, optionally filtered by topic.
@@ -557,54 +719,77 @@ async def eric_author_search(
         peer_reviewed: Limit to peer-reviewed content.
         year_from: Start year filter.
         count: Number of results (max 200).
+        start: Starting offset for pagination.
     """
-    search = f'author:"{author}"'
-    if query:
-        search += f" AND {query}"
-    if peer_reviewed:
-        search += " AND peerreviewed:T"
-    if year_from:
-        years = " OR ".join(
-            f"publicationdateyear:{y}" for y in range(int(year_from), 2027)
-        )
-        search += f" AND ({years})"
+    if not author.strip():
+        return "Invalid search: author is empty"
+    search = f"author:{_quote(author.strip())}"
+    if query and query.strip():
+        search += f" AND ({query.strip()})"
 
     return await eric_search(
         query=search,
         search_type="advanced",
+        peer_reviewed=peer_reviewed,
+        year_from=year_from,
         count=count,
+        start=start,
     )
 
 
 @mcp.tool()
-async def eric_export_ris() -> str:
+async def eric_export_ris(eric_ids: Optional[list[str]] = None) -> str:
     """
-    Export the most recent ERIC search results as RIS format.
+    Export ERIC records as RIS format.
     Import into Zotero: File → Import → paste or save as .ris file.
+
+    Args:
+        eric_ids: Optional ERIC IDs of the records to export
+                  (e.g. ["EJ1234567", "ED654321"]). Leave out to export the
+                  most recent search results.
     """
-    if not _last_results:
+    try:
+        docs, missing = await _records_for_export(eric_ids)
+    except ValueError as e:
+        return str(e)
+    except Exception as e:
+        return _failure(e)
+    if not docs:
+        if missing:
+            return f"Not found in ERIC: {', '.join(missing)}"
         return "No recent search results to export. Run a search first."
 
-    ris_blocks = []
-    for doc in _last_results:
-        ris_blocks.append(_to_ris(doc))
-
-    return "\n\n".join(ris_blocks)
+    output = "\n\n".join(_to_ris(doc) for doc in docs)
+    if missing:
+        output = f"Not found in ERIC, so not in the export: {', '.join(missing)}\n\n{output}"
+    return output
 
 
 @mcp.tool()
-async def eric_export_bibtex() -> str:
+async def eric_export_bibtex(eric_ids: Optional[list[str]] = None) -> str:
     """
-    Export the most recent ERIC search results as BibTeX format.
+    Export ERIC records as BibTeX format.
+
+    Args:
+        eric_ids: Optional ERIC IDs of the records to export
+                  (e.g. ["EJ1234567", "ED654321"]). Leave out to export the
+                  most recent search results.
     """
-    if not _last_results:
+    try:
+        docs, missing = await _records_for_export(eric_ids)
+    except ValueError as e:
+        return str(e)
+    except Exception as e:
+        return _failure(e)
+    if not docs:
+        if missing:
+            return f"Not found in ERIC: {', '.join(missing)}"
         return "No recent search results to export. Run a search first."
 
-    bib_blocks = []
-    for doc in _last_results:
-        bib_blocks.append(_to_bibtex(doc))
-
-    return "\n\n".join(bib_blocks)
+    output = "\n\n".join(_to_bibtex(doc) for doc in docs)
+    if missing:
+        output = f"% Not found in ERIC, so not in the export: {', '.join(missing)}\n\n{output}"
+    return output
 
 
 # ── Server entry point ────────────────────────────────────────────────────

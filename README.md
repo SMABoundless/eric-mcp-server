@@ -12,8 +12,15 @@ Built with [FastMCP](https://github.com/modelcontextprotocol/python-sdk). No API
 | `eric_get_record` | Retrieve full metadata for a specific ERIC record by ID |
 | `eric_thesaurus_search` | Discover ERIC descriptors (controlled vocabulary) for a topic |
 | `eric_author_search` | Search for works by a specific author |
-| `eric_export_ris` | Export results as RIS (for Zotero, EndNote, etc.) |
-| `eric_export_bibtex` | Export results as BibTeX |
+| `eric_export_ris` | Export the latest results, or records named by ERIC ID, as RIS (for Zotero, EndNote, etc.) |
+| `eric_export_bibtex` | Export the latest results, or records named by ERIC ID, as BibTeX |
+
+### Search notes
+
+- A keyword search matches records containing **any** of the words and ranks those with more of them first. Put a phrase in quotes or join words with `AND` to require all of them: `"flipped classroom" AND engagement`.
+- Filters: peer-reviewed only, full text on ERIC only, a range of publication years, and education level.
+- Up to 200 records per request; page through more with `start`.
+- Exports carry volume, issue, pages, DOI, ISSN/ISBN, descriptors, the abstract and, where ERIC holds the full text, a link to the PDF.
 
 ## Why ERIC?
 
@@ -59,6 +66,14 @@ claude mcp add eric \
 - "What ERIC descriptors are used for research on student curiosity?"
 - "Find grey literature reports on K-12 STEM education from 2020-2024"
 - "Get the full record for ED612345 and export it as RIS for Zotero"
+
+## Tests
+
+```bash
+python -m unittest discover -s tests
+```
+
+The tests replace the ERIC API with canned replies, so they need no network.
 
 ## License
 

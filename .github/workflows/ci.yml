@@ -1,0 +1,28 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.10", "3.13"]
+        # The server runs on both major versions of the MCP SDK
+        mcp: ["mcp[cli]<2", "mcp[cli]>=2"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+      - run: pip install -r requirements.txt "${{ matrix.mcp }}"
+      # Offline: the ERIC API is replaced by canned replies
+      - run: python -m unittest discover -s tests
