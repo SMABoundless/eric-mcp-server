@@ -317,5 +317,16 @@ class Braces(unittest.TestCase):
         self.assertIn("  doi = {10.1177/1086296X19877208},", server._to_bibtex(ARTICLE))
         self.assertTrue(braces_pair_up(text), "every brace in the file has its partner")
 
+    def test_a_bibtex_key_holds_only_letters_and_digits_and_no_two_are_the_same(self):
+        # Nothing from the ERIC number that could end the key early or unbalance the entry
+        odd = [{**ARTICLE, "id": "EJ12,34}5 {67"}, {**REPORT, "id": " ,{}%#\\ "}, {**REPORT, "id": None}]
+        self.assertEqual(server._bibtex_keys(odd), ["EJ1234567", "eric", "erica"])
+        self.assertTrue(server._to_bibtex(odd[0]).startswith("@article{EJ1234567,\n"))
+        # The same key twice would make BibTeX drop the second reference
+        same = [ARTICLE, {**ARTICLE, "id": "ej1234567"}, {**ARTICLE, "id": "EJ1234567,"}, REPORT]
+        self.assertEqual(server._bibtex_keys(same), ["EJ1234567", "ej1234567a", "EJ1234567b", "ED659173"])
+        self.assertEqual([server._key_suffix(n) for n in (0, 25, 26, 27, 701, 702)], ["a", "z", "aa", "ab", "zz", "aaa"])
+
+
 if __name__ == "__main__":
     unittest.main()
