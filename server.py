@@ -469,8 +469,46 @@ def _bibtex_verbatim(text: str) -> str:
     return "".join(("%7B" if c == "{" else "%7D") if i in lone else c for i, c in enumerate(text))
 
 
-def _to_bibtex(doc: dict) -> str:
-    """Convert an ERIC record to BibTeX format."""
+def _key_suffix(n: int) -> str:
+    """a, b, … z, aa, ab, …"""
+    s = ""
+    while n >= 0:
+        s = chr(97 + n % 26) + s
+        n = n // 26 - 1
+    return s
+
+
+def _bibtex_keys(docs: list[dict]) -> list[str]:
+    """A citation key for each record: its ERIC number, which is unique.
+
+    Only the number's letters and digits go in, because a comma, a brace or a
+    space in a key breaks the entry it heads; a record with nothing usable
+    gets "eric". No two keys are the same whatever their case (BibTeX does not
+    tell "EJ1" from "ej1", and drops the second of a pair): one that is taken
+    gets a, b, c… after it.
+    """
+    used: set[str] = set()
+    keys = []
+    for doc in docs:
+        base = re.sub(r"[^A-Za-z0-9]", "", _text(doc.get("id"))) or "eric"
+        key, n = base, 0
+        while key.lower() in used:
+            key = base + _key_suffix(n)
+            n += 1
+        used.add(key.lower())
+        keys.append(key)
+    return keys
+
+
+def _to_bibtex(doc: dict, key: Optional[str] = None) -> str:
+    """Convert an ERIC record to BibTeX format.
+
+    `key` is the entry's citation key; left out, it is the record's own (see
+    _bibtex_keys). A file of several records passes each one's key, so that no
+    two entries share one.
+    """
+    if key is None:
+        key = _bibtex_keys([doc])[0]
     eric_id = _text(doc.get("id")).replace(" ", "")
     _, entry_type = _doc_type(doc)
     source = _text(doc.get("source"))
@@ -523,7 +561,7 @@ def _to_bibtex(doc: dict) -> str:
     fields.append(("url", url))
     fields.append(("note", f"ERIC Number: {eric_id}"))
 
-    lines = [f"@{entry_type}{{{eric_id},"]
+    lines = [f"@{entry_type}{{{key},"]
     for name, value in fields:
         # DOIs and URLs are not escaped: LaTeX packages read them as they stand
         text = _bibtex_verbatim(value) if name in ("doi", "url") else _bibtex_escape(value)
@@ -827,7 +865,7 @@ async def eric_export_bibtex(eric_ids: Optional[list[str]] = None) -> str:
             return f"Not found in ERIC: {', '.join(missing)}"
         return "No recent search results to export. Run a search first."
 
-    output = "\n\n".join(_to_bibtex(doc) for doc in docs)
+    output = "\n\n".join(_to_bibtex(doc, key) for doc, key in zip(docs, _bibtex_keys(docs)))
     if missing:
         output = f"% Not found in ERIC, so not in the export: {', '.join(missing)}\n\n{output}"
     return output
