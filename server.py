@@ -456,6 +456,19 @@ def _bibtex_escape(text: str) -> str:
     return "".join(_LONE_BRACES[c] if i in lone else _BIBTEX_ESCAPES.get(c, c) for i, c in enumerate(text))
 
 
+def _bibtex_verbatim(text: str) -> str:
+    """A DOI or an address for a BibTeX field.
+
+    LaTeX packages read these fields as they stand, so nothing in them is
+    escaped. BibTeX still counts their braces, though, and one with no partner
+    would leave the field open or close it early. Such a brace is written as
+    %7B or %7D, the way a web address writes a brace, so a link made from the
+    field still leads to the same place.
+    """
+    lone = _lone_braces(text)
+    return "".join(("%7B" if c == "{" else "%7D") if i in lone else c for i, c in enumerate(text))
+
+
 def _to_bibtex(doc: dict) -> str:
     """Convert an ERIC record to BibTeX format."""
     eric_id = _text(doc.get("id")).replace(" ", "")
@@ -512,8 +525,8 @@ def _to_bibtex(doc: dict) -> str:
 
     lines = [f"@{entry_type}{{{eric_id},"]
     for name, value in fields:
-        # DOIs and URLs are left as they are; LaTeX packages read them verbatim
-        text = value if name in ("doi", "url") else _bibtex_escape(value)
+        # DOIs and URLs are not escaped: LaTeX packages read them as they stand
+        text = _bibtex_verbatim(value) if name in ("doi", "url") else _bibtex_escape(value)
         lines.append(f"  {name} = {{{text}}},")
     lines.append("}")
     return "\n".join(lines)
