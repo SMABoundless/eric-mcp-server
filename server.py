@@ -424,8 +424,36 @@ _BIBTEX_ESCAPES = {
 }
 
 
+_LONE_BRACES = {"{": r"\textbraceleft{}", "}": r"\textbraceright{}"}
+
+
+def _lone_braces(text: str) -> set:
+    r"""The positions of the braces in a text that have no partner.
+
+    BibTeX counts braces even after a backslash, so "\{" on its own would leave
+    the field open and "\}" would close it early: either way the rest of the
+    file is misread.
+    """
+    lone, opened = set(), []
+    for i, c in enumerate(text):
+        if c == "{":
+            opened.append(i)
+        elif c == "}":
+            if opened:
+                opened.pop()
+            else:
+                lone.add(i)
+    lone.update(opened)
+    return lone
+
+
 def _bibtex_escape(text: str) -> str:
-    return "".join(_BIBTEX_ESCAPES.get(c, c) for c in text)
+    r"""Text made safe for a BibTeX field.
+
+    Paired braces become \{ and \}; a brace with no partner becomes a command.
+    """
+    lone = _lone_braces(text)
+    return "".join(_LONE_BRACES[c] if i in lone else _BIBTEX_ESCAPES.get(c, c) for i, c in enumerate(text))
 
 
 def _to_bibtex(doc: dict) -> str:

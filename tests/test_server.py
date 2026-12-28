@@ -44,6 +44,19 @@ def run(coro):
     return asyncio.run(coro)
 
 
+def braces_pair_up(text):
+    """BibTeX's own count: every brace, whatever stands before it."""
+    depth = 0
+    for c in text:
+        if c == "{":
+            depth += 1
+        elif c == "}":
+            depth -= 1
+            if depth < 0:
+                return False
+    return depth == 0
+
+
 class FakeApi:
     """Stands in for server._get and records what was asked."""
 
@@ -264,6 +277,24 @@ class ErrorBody(unittest.TestCase):
                 run(server._get({"search": "e_fulltextauth:T"}))
         finally:
             server.httpx.AsyncClient = real
+
+
+class Braces(unittest.TestCase):
+    def test_a_brace_without_its_partner_cannot_break_the_file(self):
+        # BibTeX counts braces even after a backslash, so "\{" alone left the field open
+        for text, written in (
+            ("evidence {Ministry, 2004) shows", r"evidence \textbraceleft{}Ministry, 2004) shows"),
+            ("a } b", r"a \textbraceright{} b"),
+            ("a } b { c", r"a \textbraceright{} b \textbraceleft{} c"),
+            ("{a {b} c", r"\textbraceleft{}a \{b\} c"),
+            ("a {b} c", r"a \{b\} c"),
+        ):
+            self.assertEqual(server._bibtex_escape(text), written)
+        first = {**ARTICLE, "title": "What the evidence {Ministry, 2004) shows", "description": "A set S = {x} and a stray } here."}
+        text = server._to_bibtex(first) + "\n\n" + server._to_bibtex(REPORT)
+        self.assertIn(r"  title = {What the evidence \textbraceleft{}Ministry, 2004) shows},", text)
+        self.assertIn(r"  abstract = {A set S = \{x\} and a stray \textbraceright{} here.},", text)
+        self.assertTrue(braces_pair_up(text), "every brace in the file has its partner")
 
 
 if __name__ == "__main__":
