@@ -297,5 +297,25 @@ class Braces(unittest.TestCase):
         self.assertTrue(braces_pair_up(text), "every brace in the file has its partner")
 
 
+    def test_a_doi_or_url_is_written_as_it_stands_except_a_brace_without_its_partner(self):
+        # LaTeX packages read these fields as they are, so "_", "%", "#" and "&" must not gain a backslash
+        for text, written in (
+            ("10.1007/978-3-030-12345-6_7", "10.1007/978-3-030-12345-6_7"),
+            ("https://example.org/a_b?x=1&y=50%25#top", "https://example.org/a_b?x=1&y=50%25#top"),
+            ("10.1000/a{b}c", "10.1000/a{b}c"),
+            # BibTeX counts the braces all the same; one with no partner is written the way a web address writes it
+            ("10.1000/a{b", "10.1000/a%7Bb"),
+            ("10.1000/a}b{c", "10.1000/a%7Db%7Bc"),
+        ):
+            self.assertEqual(server._bibtex_verbatim(text), written)
+        first = {**ARTICLE, "url": "http://dx.doi.org/10.1000/a{b_c"}
+        second = {**REPORT, "url": "https://example.org/x}y_z"}
+        text = server._to_bibtex(first) + "\n\n" + server._to_bibtex(second)
+        self.assertIn("  doi = {10.1000/a%7Bb_c},", text)
+        self.assertIn("  url = {http://dx.doi.org/10.1000/a%7Bb_c},", text)
+        self.assertIn("  url = {https://example.org/x%7Dy_z},", text)
+        self.assertIn("  doi = {10.1177/1086296X19877208},", server._to_bibtex(ARTICLE))
+        self.assertTrue(braces_pair_up(text), "every brace in the file has its partner")
+
 if __name__ == "__main__":
     unittest.main()
