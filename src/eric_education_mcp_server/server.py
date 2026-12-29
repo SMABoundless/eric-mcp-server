@@ -94,8 +94,22 @@ def _create_server() -> FastMCP:
 
 mcp = _create_server()
 
-# Store last results for export
+# The most recent page of results, kept in memory so that an export with no IDs
+# ("export those") has something to hand over. A search or a record request
+# that fails empties it; one that finds nothing leaves it as it was.
 _last_results: list[dict] = []
+
+
+def _forget_results() -> None:
+    """Forget the most recent results, after a search or a record request that failed.
+
+    An export with no IDs then has nothing to hand over, where it would have
+    passed off an earlier search's records as this one's. A request refused
+    before anything is asked of ERIC (a bad year, a malformed ID) does not
+    come here, and leaves the results as they were.
+    """
+    global _last_results
+    _last_results = []
 
 # ── Helpers ────────────────────────────────────────────────────────────────
 
@@ -935,12 +949,15 @@ async def eric_search(
     try:
         data = await _get(params)
     except Exception as e:
+        # The search failed, so "export those" must not hand over the search before it
+        _forget_results()
         return _failure(e)
 
     response = data.get("response", {})
     total = response.get("numFound", 0)
     docs = response.get("docs", [])
 
+    # An empty page leaves the earlier results in place for "export those"
     if not docs:
         if total:
             return f"No results on this page: {total:,} records match, and start={start} is past the last one."
@@ -983,10 +1000,13 @@ async def eric_get_record(eric_id: str) -> str:
     try:
         data = await _get(params)
     except Exception as e:
+        _forget_results()
         return _failure(e)
 
     docs = data.get("response", {}).get("docs", [])
     if not docs:
+        # Without a record, "export it" must not hand over the search before this request
+        _forget_results()
         return f"No record found for ERIC ID: {eric_id}"
 
     doc = docs[0]
@@ -1113,7 +1133,9 @@ async def eric_export_ris(eric_ids: Optional[list[str]] = None) -> str:
     Args:
         eric_ids: Optional ERIC IDs of the records to export
                   (e.g. ["EJ1234567", "ED654321"]). Leave out to export the
-                  most recent search results.
+                  most recent search results. After a search or a record
+                  request that failed there are none, until the next one
+                  that succeeds.
     """
     try:
         docs, missing = await _records_for_export(eric_ids)
@@ -1124,7 +1146,7 @@ async def eric_export_ris(eric_ids: Optional[list[str]] = None) -> str:
     if not docs:
         if missing:
             return f"Not found in ERIC: {', '.join(missing)}"
-        return "No recent search results to export. Run a search first."
+        return "No recent search results to export. Run a search first, or name the records by ERIC ID."
 
     output = "\n\n".join(_to_ris(doc) for doc in docs)
     if missing:
@@ -1144,7 +1166,9 @@ async def eric_export_bibtex(eric_ids: Optional[list[str]] = None) -> str:
     Args:
         eric_ids: Optional ERIC IDs of the records to export
                   (e.g. ["EJ1234567", "ED654321"]). Leave out to export the
-                  most recent search results.
+                  most recent search results. After a search or a record
+                  request that failed there are none, until the next one
+                  that succeeds.
     """
     try:
         docs, missing = await _records_for_export(eric_ids)
@@ -1155,7 +1179,7 @@ async def eric_export_bibtex(eric_ids: Optional[list[str]] = None) -> str:
     if not docs:
         if missing:
             return f"Not found in ERIC: {', '.join(missing)}"
-        return "No recent search results to export. Run a search first."
+        return "No recent search results to export. Run a search first, or name the records by ERIC ID."
 
     output = "\n\n".join(_to_bibtex(doc, key) for doc, key in zip(docs, _bibtex_keys(docs)))
     if missing:
