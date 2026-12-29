@@ -208,6 +208,88 @@ class Tools(ServerTest):
         self.assertIn("No results found", run(server.eric_search("zzz")))
         self.assertEqual(server._last_results, [ARTICLE])
 
+    def test_a_failed_search_leaves_nothing_to_export(self):
+        import httpx
+
+        failures = [
+            server.EricAPIError("undefined field nosuchfield"),
+            httpx.ReadTimeout("timed out"),
+            httpx.ConnectError("no route to host"),
+            ValueError("not JSON"),
+        ]
+        for error in failures:
+            with self.subTest(error=type(error).__name__):
+                server._last_results = [ARTICLE]
+                self.use(error=error)
+                run(server.eric_search("cats"))
+                self.assertEqual(server._last_results, [])
+                # Not the earlier search's record, passed off as this one's
+                for export in (server.eric_export_ris, server.eric_export_bibtex):
+                    text = run(export())
+                    self.assertIn("No recent search results to export", text)
+                    self.assertNotIn("EJ1234567", text)
+
+    def test_a_failed_author_search_leaves_nothing_to_export(self):
+        server._last_results = [ARTICLE]
+        self.use(error=server.EricAPIError("syntax error"))
+        self.assertIn("ERIC rejected the query", run(server.eric_author_search("Garcia, Antero")))
+        self.assertEqual(server._last_results, [])
+
+    def test_a_record_request_that_fails_or_finds_nothing_leaves_nothing_to_export(self):
+        server._last_results = [ARTICLE]
+        self.use(error=server.EricAPIError("syntax error"))
+        self.assertIn("ERIC rejected the query", run(server.eric_get_record("ED659173")))
+        self.assertEqual(server._last_results, [])
+
+        server._last_results = [ARTICLE]
+        self.use(docs=[])
+        self.assertIn("No record found for ERIC ID: ED000001", run(server.eric_get_record("ED000001")))
+        self.assertEqual(server._last_results, [])
+        self.assertIn("No recent search results to export", run(server.eric_export_ris()))
+
+    def test_a_request_refused_before_eric_is_asked_keeps_the_earlier_results(self):
+        api = self.use(docs=[REPORT])
+        for refused in (
+            server.eric_search("cats", year_from="soon"),
+            server.eric_search("   "),
+            server.eric_author_search("  "),
+            server.eric_get_record("id:* OR x"),
+        ):
+            server._last_results = [ARTICLE]
+            run(refused)
+            self.assertEqual(server._last_results, [ARTICLE])
+        self.assertEqual(api.calls, [])
+
+    def test_the_next_search_that_succeeds_is_remembered_again(self):
+        server._last_results = [ARTICLE]
+        self.use(error=server.EricAPIError("syntax error"))
+        run(server.eric_search("cats"))
+        self.use(docs=[REPORT])
+        run(server.eric_search("cats"))
+        self.assertEqual(server._last_results, [REPORT])
+        self.assertIn("AN  - ED659173", run(server.eric_export_ris()))
+
+    def test_named_records_can_be_exported_after_a_failed_search(self):
+        server._last_results = [ARTICLE]
+        self.use(error=server.EricAPIError("syntax error"))
+        run(server.eric_search("cats"))
+        api = self.use(docs=[ARTICLE])
+        self.assertIn("AN  - EJ1234567", run(server.eric_export_ris(["EJ1234567"])))
+        self.assertEqual(api.calls[0]["search"], "id:(EJ1234567)")
+
+    def test_an_export_that_fails_keeps_the_results(self):
+        server._last_results = [ARTICLE]
+        self.use(error=server.EricAPIError("syntax error"))
+        self.assertIn("ERIC rejected the query", run(server.eric_export_ris(["ED659173"])))
+        self.assertEqual(server._last_results, [ARTICLE])
+
+    def test_a_failed_descriptor_search_keeps_the_results(self):
+        # It never becomes the most recent results, so it does not empty them
+        server._last_results = [ARTICLE]
+        self.use(error=server.EricAPIError("syntax error"))
+        self.assertIn("ERIC rejected the query", run(server.eric_thesaurus_search("civics")))
+        self.assertEqual(server._last_results, [ARTICLE])
+
     def test_bad_year_is_explained(self):
         api = self.use(docs=[ARTICLE])
         self.assertIn("four-digit year", run(server.eric_search("cats", year_from="soon")))

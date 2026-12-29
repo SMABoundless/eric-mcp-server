@@ -21,6 +21,7 @@ Built with [FastMCP](https://github.com/modelcontextprotocol/python-sdk). No API
 - Filters: peer-reviewed only, full text on ERIC only, a range of publication years, and education level.
 - Up to 200 records per request; page through more with `start`.
 - Exports carry volume, issue, pages, DOI, ISSN/ISBN, descriptors, the abstract and, where ERIC holds the full text, a link to the PDF.
+- An export with no IDs gives the most recent results. A search or a record request that fails empties them, so an export after a failure cannot hand over an earlier search's records; a search that finds nothing leaves them in place. Records named by ERIC ID can always be exported.
 
 ### Authors' names
 
