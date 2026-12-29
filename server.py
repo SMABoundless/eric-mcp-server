@@ -72,7 +72,8 @@ ERIC_ID_PATTERN = re.compile(r"^E[DJ]\d+$", re.IGNORECASE)
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("eric-mcp")
 
-# This server's version, as it reports it to a client. Raise it when the server changes.
+# This server's version, as it reports it to a client. Raise it when the server changes,
+# here, in the copy of this file under src/ and in pyproject.toml.
 SERVER_VERSION = "1.0.0"
 
 
