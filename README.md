@@ -11,7 +11,7 @@ Built with [FastMCP](https://github.com/modelcontextprotocol/python-sdk). No API
 | `eric_search` | Search by keyword, title, author, subject descriptor, or source with filtering |
 | `eric_get_record` | Retrieve full metadata for a specific ERIC record by ID |
 | `eric_thesaurus_search` | Discover ERIC descriptors (controlled vocabulary) for a topic |
-| `eric_author_search` | Search for works by a specific author |
+| `eric_author_search` | Search for works by a specific author, with the name in either order |
 | `eric_export_ris` | Export the latest results, or records named by ERIC ID, as RIS (for Zotero, EndNote, etc.) |
 | `eric_export_bibtex` | Export the latest results, or records named by ERIC ID, as BibTeX |
 
@@ -21,6 +21,14 @@ Built with [FastMCP](https://github.com/modelcontextprotocol/python-sdk). No API
 - Filters: peer-reviewed only, full text on ERIC only, a range of publication years, and education level.
 - Up to 200 records per request; page through more with `start`.
 - Exports carry volume, issue, pages, DOI, ISSN/ISBN, descriptors, the abstract and, where ERIC holds the full text, a link to the PDF.
+
+### Authors' names
+
+ERIC lists an author as `Kashdan, Todd` on records up to about 2015 and as `Todd Kashdan` on later ones.
+
+- **Searching:** give the name in either order and both forms are found. A middle name or initial can be left out; a first name must be spelled out, because ERIC does not match `T.` to `Todd`. ERIC has no author identifiers, so a common name matches several people.
+- **Exporting:** names are written family name first, whichever way ERIC lists them. Editors and compilers (`Banta, Trudy W., Ed.`) are exported as editors, and an organisation's name is kept whole in BibTeX. `And Others`, which ERIC writes where it left authors out, is dropped from RIS and becomes `and others` in BibTeX.
+- **Limits:** a family name of two words with nothing joining them (`Alba Arias Álvarez`) is exported under its last word, and an organisation with no telltale word in its name is read as a person. Classic BibTeX styles print editors only for books and collections, so a report with editors and no authors is listed there without names; biblatex and Zotero read the editors.
 
 ## Why ERIC?
 
