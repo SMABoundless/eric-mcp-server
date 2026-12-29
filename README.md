@@ -31,6 +31,14 @@ Approximately 40% of ERIC's collection is grey literature (reports, white papers
 ### 1. Install
 
 ```bash
+pip install eric-education-mcp-server
+```
+
+The package is `eric-education-mcp-server`. The package called `eric-mcp-server` on PyPI is someone else's project and has nothing to do with ERIC.
+
+Or install from source:
+
+```bash
 cd eric-mcp-server
 python3 -m venv venv
 source venv/bin/activate
@@ -40,6 +48,19 @@ pip install -r requirements.txt
 ### 2. Add to Claude Desktop
 
 Add this to your `claude_desktop_config.json`:
+
+```json
+{
+  "mcpServers": {
+    "eric": {
+      "command": "uvx",
+      "args": ["eric-education-mcp-server"]
+    }
+  }
+}
+```
+
+If you installed from source, run that copy instead:
 
 ```json
 {
@@ -55,9 +76,7 @@ Add this to your `claude_desktop_config.json`:
 Or if using Claude Code CLI:
 
 ```bash
-claude mcp add eric \
-  /path/to/eric-mcp-server/venv/bin/python \
-  /path/to/eric-mcp-server/server.py
+claude mcp add eric uvx eric-education-mcp-server
 ```
 
 ## Usage examples
@@ -78,3 +97,5 @@ The tests replace the ERIC API with canned replies, so they need no network.
 ## License
 
 MIT
+
+<!-- mcp-name: io.github.SMABoundless/eric -->

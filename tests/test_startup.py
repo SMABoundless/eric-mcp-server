@@ -18,7 +18,7 @@ sys.path.insert(0, str(ROOT))
 import server as eric_server  # noqa: E402
 
 EXPECTED_TOOLS = ['eric_author_search', 'eric_export_bibtex', 'eric_export_ris', 'eric_get_record', 'eric_search', 'eric_thesaurus_search']
-COMMANDS = [['server.py']]
+COMMANDS = [['server.py'], ['-c', 'from eric_education_mcp_server import main; main()']]
 # The ERIC API needs no key
 ENV = {}
 
