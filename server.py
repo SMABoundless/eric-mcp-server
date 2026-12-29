@@ -28,6 +28,7 @@ Usage — add to claude_desktop_config.json:
 import html
 import logging
 import re
+import unicodedata
 from typing import Optional
 
 import httpx
@@ -211,6 +212,29 @@ def _quote(text: str) -> str:
     return f'"{escaped}"'
 
 
+def _author_clause(name: str) -> str:
+    """The ERIC query for an author's name.
+
+    ERIC lists the authors of older records as "Garcia, Antero" and of newer
+    ones as "Antero Garcia", and a phrase matches only the order it is typed
+    in, so either way of typing a name used to miss part of a person's work.
+    The name is sent given name first, with as many words of slack as it has
+    words. That matches both orders, and a middle name or initial the name
+    left out ("Laura M. Justice" for "Laura Justice"), and not someone whose
+    name holds the same words further apart ("Wang, Xiao Li" for "Li Wang").
+    A single word, or an organisation, is matched as typed.
+    """
+    # "Banta, Trudy W., Ed." as copied from a record: the mark is not part of the name
+    person, _ = _read_contributor(name)
+    family, given, _ = _split_name(person)
+    if not given:
+        return f"author:{_quote(person)}"
+    given_first = f"{given} {family}"
+    # Counted as ERIC's index counts them: "Emrey-Arras" and "P.M." are two words each
+    words = len([w for w in re.split(r"[\W_]+", given_first) if w])
+    return f"author:{_quote(given_first)}~{words}"
+
+
 def _year(value, name: str) -> Optional[int]:
     """A year argument as a number; None when it was not given."""
     if value is None or str(value).strip() == "":
@@ -247,7 +271,9 @@ def _build_search(
     query = query.strip()
     if not query:
         raise ValueError("query is empty")
-    if search_type in ("title", "author", "subject", "source"):
+    if search_type == "author":
+        search = _author_clause(query)
+    elif search_type in ("title", "subject", "source"):
         search = f"{search_type}:{_quote(query)}"
     else:
         search = query
@@ -349,6 +375,191 @@ def _format_record(doc: dict, verbose: bool = False) -> str:
     return "\n".join(lines)
 
 
+# ── Names ──────────────────────────────────────────────────────────────────
+#
+# ERIC gives one string per author. Records up to about 2015 have "Garcia,
+# Antero"; later ones mostly "Antero Garcia". An editor or compiler is marked
+# at the end ("Banta, Trudy W., Ed.", "Mafalda Carmo Ed.", "Rebekah Hutton,
+# Editor"), a long list is cut short with "And Others", and a few names are
+# organisations. RIS and BibTeX want the family name first, editors apart from
+# authors, and a group kept whole. Splitting a name is a judgement, and it is
+# wrong for some names: a family name of two words with no comma ("María
+# García González"), and a group whose name has none of the words below.
+# The same rules as the ERIC MCP App (server/services/names.ts there).
+
+# A letter or a digit, as a character class without its brackets
+_WORD_CHAR = r"[^\W_]"
+# Words that mark a group. Whole words only: "Studyvin" is a person.
+_GROUP_WORDS = re.compile(
+    rf"(?<!{_WORD_CHAR})(?:groups?|grp|consorti(?:um|a)|collaborat(?:ions?|ives?|ors)|investigators|network|committee"
+    r"|council|teams?|task ?force|working party|initiative|alliance|societ(?:y|ies)|association|foundation|federation"
+    r"|organi[sz]ations?|commission|agency|ministry|department|division|institut(?:e|es|ion)?|universit(?:y|ies)"
+    r"|hospitals?|cent(?:er|re|ers|res)|program(?:me)?|project|registry|library|libraries|research|declaration"
+    rf"|inc|ltd|llc|gmbh)(?!{_WORD_CHAR})|[&@]|[0-9]{{2}}|\)$",
+    re.IGNORECASE,
+)
+# "Declaration on Open Science": no person's name has these words in lower
+# case. "in" is left to the Dutch: "Jan in 't Veld" is a person.
+_GROUP_LINK = re.compile(
+    r"\s(?:of|on|for|the|and)\s|\sin\s(?!['’]t\s|de[nr]?\s|het\s)|^(?:[Oo]n [Bb]ehalf [Oo]f|[Ff]or [Tt]he)\s"
+)
+# ERIC's oldest records are in capitals: "BREWIN, CHARLES E., JR."
+_SUFFIX_WORDS = r"Jr\.?|JR\.?|Sr\.?|SR\.?|2nd|3rd|4th|II\.?|III\.?|IV\.?"
+_SUFFIX_LAST = re.compile(rf"(.+ .+?),? ({_SUFFIX_WORDS})")
+_SUFFIX_ONLY = re.compile(_SUFFIX_WORDS)
+# Words that belong with the family name that follows them: "van Gogh", "De La Cruz", "Al Rawahi"
+_PARTICLES = {
+    "van", "von", "der", "den", "de", "del", "della", "di", "da", "dos", "du", "la", "las", "le", "los",
+    "ter", "ten", "ibn", "al", "el", "st", "st.",
+}
+# Particles only in lower case. With a capital they are as often a name: "Wen Bin Wei", "Jong Do Seo".
+_LOWER_PARTICLES = {"bin", "do", "das"}
+# "Ortega y Gasset", "Costa e Silva", "Puig i Cadafalch": two family names joined
+_JOINS = {"y", "e", "i"}
+# In a Vietnamese name "Van" and "Le" are names, not particles: "Hung Van Nguyen"
+_VIETNAMESE = {
+    "nguyen", "tran", "le", "pham", "hoang", "huynh", "phan", "vu", "vo", "dang", "bui", "do", "ho", "ngo",
+    "duong", "ly", "dinh", "truong", "trinh", "doan", "luong", "dao", "cao", "lai", "lam", "mai", "thai",
+    "chu", "luu", "phung", "quach", "kieu", "trieu", "giang", "vuong", "chau", "thi",
+}
+# Family names of two letters that are often written in capitals: "Xiaopeng LI"
+_SHORT_FAMILY = frozenset(
+    "AI AN AO BA BI BO BU DO DU FU GE GO GU HA HE HO HU IM JI JO JU KE KI KO KU LA LE LI LO LU LV LY MA MI MO MU"
+    " NA NG NI NO OH OU PI PU QI QU RA RI RO RU SO SU TA TO TU UM VO VU WI WU XI XU YE YI YO YU ZU".split()
+)
+
+
+def _fold(word: str) -> str:
+    """A word without its accents, in lower case."""
+    plain = "".join(c for c in unicodedata.normalize("NFKD", word) if not unicodedata.category(c).startswith("M"))
+    return plain.replace("đ", "d").replace("Đ", "d").lower()
+
+
+def _capitals(word: str, least: int, most: int) -> bool:
+    """Whether a word is nothing but `least` to `most` capital letters."""
+    return least <= len(word) <= most and all(unicodedata.category(c) == "Lu" for c in word)
+
+
+def _is_initials(word: str) -> bool:
+    """"P", "P.T." or "P.-T." as the first word of a name."""
+    return _capitals(re.sub(r"[.\-]", "", word), 1, 3)
+
+
+def _is_one_initial(word: str) -> bool:
+    """"K" or "K." """
+    return _capitals(word[:-1] if len(word) > 1 and word.endswith(".") else word, 1, 1)
+
+
+def _is_last_initials(word: str) -> bool:
+    """Initials as the last word: "P" in "Groth P", "JA" in "Smith JA", "E.A.".
+
+    Three capitals with no dots are read as a family name ("Eun Young LEE"),
+    and so are two that make a common one ("Xiaopeng LI").
+    """
+    if "." in word:
+        return _is_initials(word)
+    return _capitals(word, 1, 1) or (_capitals(word, 2, 2) and word not in _SHORT_FAMILY)
+
+
+def _is_particle(words: list, index: int) -> bool:
+    """Whether the word at `index` is a particle of the family name after it."""
+    word = words[index]
+    if word in _LOWER_PARTICLES:
+        return True
+    if word.lower() not in _PARTICLES:
+        return False
+    if word == word.lower():
+        return True
+    return not any(_fold(other) in _VIETNAMESE for i, other in enumerate(words) if i != index)
+
+
+def _is_et_al(name: str) -> bool:
+    """ERIC's "And Others", which stands for the authors it left out, and "et al." """
+    return re.fullmatch(r"(?:et\.? al\.?|and others\.?)", name.strip(), re.IGNORECASE) is not None
+
+
+# The marks ERIC puts after a name. An editor or compiler is an editor here:
+# RIS and BibTeX have no compiler. A contributor or rapporteur is listed with
+# the authors, which is the nearest place either format has.
+_EDITOR_MARK = r"eds?\.?|editors?|comps?\.?|compilers?"
+_AUTHOR_MARK = r"contributors?|rapporteurs?"
+_IS_EDITOR_MARK = re.compile(_EDITOR_MARK, re.IGNORECASE)
+# After a comma: "Banta, Trudy W., Ed.", "Rebekah Hutton, Editor"
+_MARK_AFTER_COMMA = re.compile(rf"(.+),\s*({_EDITOR_MARK}|{_AUTHOR_MARK})", re.IGNORECASE)
+# After a space, only with its full stop: "Mafalda Carmo Ed.", "Kibbee, Douglas A. Ed."
+_MARK_AFTER_SPACE = re.compile(r"(.+ .+) (?:eds?|comps?)\.", re.IGNORECASE)
+# "Harris, Ed" is someone called Ed: a short mark with no full stop needs a whole name before it
+_SHORT_MARK = re.compile(r"(?:eds?|comps?)", re.IGNORECASE)
+
+
+def _read_contributor(listed: str) -> tuple[str, str]:
+    """An author as ERIC lists it: the name without its mark, and "author" or "editor"."""
+    name = re.sub(r"[,;]+$", "", " ".join(listed.split()))
+    after_comma = _MARK_AFTER_COMMA.fullmatch(name)
+    if after_comma:
+        person, mark = after_comma.groups()
+        whole = "," in person or (" " in person and not _SHORT_MARK.fullmatch(mark))
+        if whole:
+            return person.strip(), "editor" if _IS_EDITOR_MARK.fullmatch(mark) else "author"
+    after_space = _MARK_AFTER_SPACE.fullmatch(name)
+    if after_space:
+        return after_space.group(1).strip(), "editor"
+    return name, "author"
+
+
+def _contributors(listed: list[str]) -> tuple[list[str], list[str], bool]:
+    """A record's authors and editors, without "And Others", and whether ERIC left some out."""
+    people = [_read_contributor(name) for name in listed if not _is_et_al(name)]
+    authors = [name for name, role in people if role == "author"]
+    editors = [name for name, role in people if role == "editor"]
+    return authors, editors, len(people) < len(listed)
+
+
+def _split_name(name: str) -> tuple[str, str, str]:
+    """(family, given, suffix) of a name as written. "Ludwig van Beethoven" is van Beethoven, Ludwig.
+
+    The whole name of a group, or of someone with one name, is the family part.
+    """
+    rest = " ".join(name.split())
+    if _GROUP_WORDS.search(rest) or _GROUP_LINK.search(rest):
+        return rest, "", ""
+    suffix = ""
+    jr = _SUFFIX_LAST.fullmatch(rest)
+    if jr:
+        rest, suffix = jr.groups()
+    if "," in rest:
+        family, *others = [part for part in (p.strip() for p in rest.split(",")) if part] or [""]
+        # BibTeX's order: "Jack, Jr., Clifford"
+        if len(others) > 1 and _SUFFIX_ONLY.fullmatch(others[0]):
+            suffix = others.pop(0)
+        return family, " ".join(others), suffix
+    words = rest.split(" ")
+    if len(words) == 1:
+        return rest, "", ""
+    # "Groth P" is family name first; in "J. K. LEE" the initials already came first
+    if _is_last_initials(words[-1]) and not _is_initials(words[0]):
+        # "Lakshmi K R": every initial at the end goes with the given names
+        first = len(words) - 1
+        while first > 1 and _is_one_initial(words[first - 1]):
+            first -= 1
+        return " ".join(words[:first]), " ".join(words[first:]), suffix
+    start = len(words) - 1
+    while start > 1:
+        if _is_particle(words, start - 1):
+            start -= 1
+        elif start > 2 and words[start - 1] in _JOINS:
+            start -= 2
+        else:
+            break
+    return " ".join(words[start:]), " ".join(words[:start]), suffix
+
+
+def _surname_first(name: str) -> str:
+    """"Piwowar, Heather" or "Jack, Clifford, Jr.": the order RIS asks for. A group stays as it is."""
+    return ", ".join(part for part in _split_name(name) if part)
+
+
+
 def _doc_type(doc: dict) -> tuple[str, str]:
     """The RIS type and BibTeX entry type for a record."""
     pub_type = _text(doc.get("publicationtype"))
@@ -365,17 +576,36 @@ def _doc_type(doc: dict) -> tuple[str, str]:
     return "GEN", "misc"
 
 
+def _ris_editors(ris_type: str, has_authors: bool) -> tuple[str, str]:
+    """The RIS type and the tag for a record's editors.
+
+    Reference managers read the tag by type: a book with editors and no
+    authors is an edited book, whose AU is its editor; in another book A2 is
+    the series editor, so A3 is used.
+    """
+    if ris_type != "BOOK":
+        return ris_type, "A2"
+    return ("BOOK", "A3") if has_authors else ("EDBOOK", "AU")
+
+
 def _to_ris(doc: dict) -> str:
     """Convert an ERIC record to RIS format."""
     eric_id = _text(doc.get("id"))
     ris_type, _ = _doc_type(doc)
+    authors, editors, _ = _contributors(_items(doc.get("author")))
+    editor_tag = ""
+    if editors:
+        ris_type, editor_tag = _ris_editors(ris_type, bool(authors))
     lines = [f"TY  - {ris_type}"]
 
     title = _text(doc.get("title"))
     if title:
         lines.append(f"TI  - {title}")
-    for author in _items(doc.get("author")):
-        lines.append(f"AU  - {author}")
+    # "And Others" is left out: RIS has no word for it, and it would be read as a person
+    for author in authors:
+        lines.append(f"AU  - {_surname_first(author)}")
+    for editor in editors:
+        lines.append(f"{editor_tag}  - {_surname_first(editor)}")
 
     year = _text(doc.get("publicationdateyear"))
     if year:
@@ -488,6 +718,24 @@ def _bibtex_verbatim(text: str) -> str:
     return "".join(("%7B" if c == "{" else "%7D") if i in lone else c for i, c in enumerate(text))
 
 
+def _bibtex_name(name: str) -> str:
+    """"Jack, Jr., Clifford": the order BibTeX asks for, made safe for LaTeX.
+
+    A group is braced: BibTeX would otherwise split its name into first and
+    last names, and into two authors at any "and".
+    """
+    family, given, suffix = _split_name(name)
+    if not given:
+        text = _bibtex_escape(family)
+        return f"{{{text}}}" if re.search(r"[\s,]", family) else text
+    return ", ".join(_bibtex_escape(part) for part in (family, suffix, given) if part)
+
+
+def _bibtex_people(names: list[str], cut: bool) -> str:
+    """Names for an author or editor field; "others" is BibTeX's own way to say the list was cut short."""
+    return " and ".join([_bibtex_name(name) for name in names] + (["others"] if cut else []))
+
+
 def _key_suffix(n: int) -> str:
     """a, b, … z, aa, ab, …"""
     s = ""
@@ -533,9 +781,11 @@ def _to_bibtex(doc: dict, key: Optional[str] = None) -> str:
     source = _text(doc.get("source"))
 
     fields: list[tuple[str, str]] = []
-    authors = " and ".join(_items(doc.get("author")))
+    authors, editors, others = _contributors(_items(doc.get("author")))
     if authors:
-        fields.append(("author", authors))
+        fields.append(("author", _bibtex_people(authors, others)))
+    if editors:
+        fields.append(("editor", _bibtex_people(editors, others and not authors)))
     fields.append(("title", _text(doc.get("title"))))
     year = _text(doc.get("publicationdateyear"))
     if year:
@@ -582,8 +832,14 @@ def _to_bibtex(doc: dict, key: Optional[str] = None) -> str:
 
     lines = [f"@{entry_type}{{{key},"]
     for name, value in fields:
-        # DOIs and URLs are not escaped: LaTeX packages read them as they stand
-        text = _bibtex_verbatim(value) if name in ("doi", "url") else _bibtex_escape(value)
+        if name in ("author", "editor"):
+            # Names are escaped one at a time, so the braces that keep an organisation's name whole stay braces
+            text = value
+        elif name in ("doi", "url"):
+            # DOIs and URLs are not escaped: LaTeX packages read them as they stand
+            text = _bibtex_verbatim(value)
+        else:
+            text = _bibtex_escape(value)
         lines.append(f"  {name} = {{{text}}},")
     lines.append("}")
     return "\n".join(lines)
@@ -642,7 +898,8 @@ async def eric_search(
         search_type: One of: keyword, title, author, subject, source, advanced.
                      - keyword: searches all fields (default)
                      - title: searches the title field for the phrase
-                     - author: searches the author field
+                     - author: a name in either order ("Kashdan, Todd" or
+                       "Todd Kashdan"), as in eric_author_search
                      - subject: searches ERIC descriptors (controlled vocabulary)
                      - source: searches by journal or publisher name
                      - advanced: pass a raw ERIC query (e.g. subject:"Blended Learning" AND author:"Smith")
@@ -811,8 +1068,16 @@ async def eric_author_search(
     """
     Search ERIC for works by a specific author, optionally filtered by topic.
 
+    ERIC lists an author as "Kashdan, Todd" on older records and as "Todd
+    Kashdan" on newer ones; the name can be given in either order and both are
+    found. ERIC has no author identifiers, so a common name matches several
+    people.
+
     Args:
-        author: Author name (e.g. "Kashdan, Todd" or "Loewenstein").
+        author: The author's name in either order (e.g. "Kashdan, Todd" or
+                "Todd Kashdan"), or a surname alone (e.g. "Loewenstein"). A
+                middle name or initial can be left out; a first name must be
+                spelled out, because ERIC does not match "T." to "Todd".
         query: Optional additional keywords to narrow results.
         peer_reviewed: Limit to peer-reviewed content.
         year_from: Start year filter.
@@ -821,7 +1086,7 @@ async def eric_author_search(
     """
     if not author.strip():
         return "Invalid search: author is empty"
-    search = f"author:{_quote(author.strip())}"
+    search = _author_clause(author.strip())
     if query and query.strip():
         search += f" AND ({query.strip()})"
 
@@ -840,6 +1105,10 @@ async def eric_export_ris(eric_ids: Optional[list[str]] = None) -> str:
     """
     Export ERIC records as RIS format.
     Import into Zotero: File → Import → paste or save as .ris file.
+
+    Names are written family name first, whichever way ERIC lists them.
+    Editors and compilers ("Banta, Trudy W., Ed.") are exported as editors,
+    and "And Others" is left out.
 
     Args:
         eric_ids: Optional ERIC IDs of the records to export
@@ -867,6 +1136,10 @@ async def eric_export_ris(eric_ids: Optional[list[str]] = None) -> str:
 async def eric_export_bibtex(eric_ids: Optional[list[str]] = None) -> str:
     """
     Export ERIC records as BibTeX format.
+
+    Names are written family name first, whichever way ERIC lists them.
+    Editors and compilers go in the editor field, an organisation's name is
+    kept whole, and "And Others" becomes BibTeX's "and others".
 
     Args:
         eric_ids: Optional ERIC IDs of the records to export

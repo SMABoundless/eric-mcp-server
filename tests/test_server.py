@@ -218,7 +218,7 @@ class Tools(ServerTest):
         run(server.eric_author_search("Garcia, Antero", query="civic OR writing", peer_reviewed=True, year_from="2015"))
         self.assertEqual(
             api.calls[0]["search"],
-            '(author:"Garcia, Antero" AND (civic OR writing)) AND peerreviewed:T AND publicationdateyear:[2015 TO *]',
+            '(author:"Antero Garcia"~2 AND (civic OR writing)) AND peerreviewed:T AND publicationdateyear:[2015 TO *]',
         )
 
     def test_get_record_checks_the_id(self):
