@@ -72,7 +72,25 @@ ERIC_ID_PATTERN = re.compile(r"^E[DJ]\d+$", re.IGNORECASE)
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("eric-mcp")
 
-mcp = FastMCP("ERIC")
+# This server's version, as it reports it to a client. Raise it when the server changes.
+SERVER_VERSION = "1.0.0"
+
+
+def _create_server() -> FastMCP:
+    """The server, reporting its own version.
+
+    Left alone, mcp 2.x reports an empty version and mcp 1.x reports the SDK's.
+    """
+    try:
+        return FastMCP("ERIC", version=SERVER_VERSION)
+    except TypeError:
+        # mcp 1.x takes no version
+        server = FastMCP("ERIC")
+        server._mcp_server.version = SERVER_VERSION
+        return server
+
+
+mcp = _create_server()
 
 # Store last results for export
 _last_results: list[dict] = []
